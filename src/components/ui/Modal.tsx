@@ -1,7 +1,14 @@
 "use client";
 
-import { useEffect, type ReactNode } from "react";
+import { useEffect, useSyncExternalStore, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { cn } from "@/lib/utils";
+
+const noopSubscribe = () => () => {};
+/** false during SSR/hydration, true once on the client — no setState-in-effect. */
+function useMounted(): boolean {
+  return useSyncExternalStore(noopSubscribe, () => true, () => false);
+}
 import { X } from "@phosphor-icons/react";
 
 type Props = {
@@ -35,9 +42,19 @@ export function Modal({ open, onClose, title, children, className }: Props) {
     };
   }, [open]);
 
-  if (!open) return null;
+  // Portal target (client only). Prod incident 2026-12-17: a modal rendered
+  // inside a Card with `animate-fade-up` was positioned relative to the CARD,
+  // not the screen — the finished animation leaves a transform on the card,
+  // which makes it the containing block for `fixed` descendants. On a phone
+  // the "Review & Send Invitations" sheet landed below the viewport: a dim
+  // screen and nothing to tap. Rendering at document.body makes `fixed`
+  // mean the viewport again, for every modal anywhere in the tree.
+  const mounted = useMounted();
 
-  return (
+  if (!open || !mounted) return null;
+  const portalTarget = document.body;
+
+  return createPortal(
     // Outer wrapper catches all clicks, prevents them from reaching page beneath.
     // Overlay layering scale (keep consistent across components):
     //   nav z-30 · SlidePanel z-40/z-50 · Modal z-[60] · Lightbox z-[70] · Toast z-[80]
@@ -100,6 +117,7 @@ export function Modal({ open, onClose, title, children, className }: Props) {
         {/* Content */}
         <div className="px-6 py-6">{children}</div>
       </div>
-    </div>
+    </div>,
+    portalTarget
   );
 }
