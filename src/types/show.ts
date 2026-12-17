@@ -193,6 +193,10 @@ export type ShowTeamMember = {
   /** Headshot (profiles.avatar_url) — hub team cards. Optional: mock rows
    *  and older readers don't carry it. */
   avatarUrl?: string | null;
+  /** No linked account yet (guest seat, migration 029). */
+  isGuest?: boolean;
+  /** When the invite email / notification went out; null = not yet. */
+  invitedAt?: string | null;
 };
 
 export type AuditionGroup = {

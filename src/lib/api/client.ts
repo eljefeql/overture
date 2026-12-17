@@ -405,6 +405,8 @@ function rowToTeamMember(r: any): ShowTeamMember {
     email: r.profiles?.email ?? r.guest_email ?? null,
     phone: r.profiles?.phone ?? null,
     avatarUrl: r.profiles?.avatar_url ?? null,
+    isGuest: !r.user_id,
+    invitedAt: r.invited_at ?? null,
   };
 }
 /* eslint-enable @typescript-eslint/no-explicit-any */
@@ -550,13 +552,17 @@ export async function getHomeRoute(userId: string): Promise<string> {
   if (!isSupabaseConfigured) return "/discover";
   try {
     const supabase = getSupabase();
-    const [{ data: members }, { data: actorRole }] = await Promise.all([
+    const [{ data: members }, { data: actorRole }, { data: seats }] = await Promise.all([
       supabase.from("org_members").select("id").eq("user_id", userId).limit(1),
       supabase
         .from("talent_roles").select("user_id")
         .eq("user_id", userId).eq("role_type", "actor").maybeSingle(),
+      supabase.from("show_team_members").select("id").eq("user_id", userId).limit(1),
     ]);
-    if ((members?.length ?? 0) > 0 && !actorRole) return "/org";
+    if (actorRole) return "/discover";
+    if ((members?.length ?? 0) > 0) return "/org";
+    // Show-team collaborator with no theatre membership → their shows.
+    if ((seats?.length ?? 0) > 0) return "/shows";
   } catch {
     // fall through
   }
@@ -671,6 +677,135 @@ export interface PendingOrgInvite {
   inviterName: string | null;
   /** True when sign-in already claimed the invite (membership exists). */
   alreadyMember?: boolean;
+  /** 'team' = a show-team seat (migration 029); default 'org'. */
+  kind?: "org" | "team";
+  showId?: string;
+  showTitle?: string;
+}
+
+// ─── Show-team invites (migration 029) ───────────────────────────────────────
+// Same shape as the org invite link: /join/team/<team member id>.
+
+const PENDING_TEAM_INVITE_KEY = "overture.pendingTeamInviteId";
+
+export function rememberPendingTeamInvite(memberId: string) {
+  try {
+    localStorage.setItem(PENDING_TEAM_INVITE_KEY, memberId);
+  } catch {
+    /* ignore */
+  }
+}
+export function readPendingTeamInvite(): string | null {
+  try {
+    return localStorage.getItem(PENDING_TEAM_INVITE_KEY);
+  } catch {
+    return null;
+  }
+}
+export function forgetPendingTeamInvite() {
+  try {
+    localStorage.removeItem(PENDING_TEAM_INVITE_KEY);
+  } catch {
+    /* ignore */
+  }
+}
+
+/** Absolute, shareable join link for a show-team seat. */
+export function teamInviteLink(memberId: string): string {
+  return publicShareUrl(`/join/team/${memberId}`);
+}
+
+export interface TeamInvitePreview {
+  id: string;
+  showId: string;
+  showTitle: string;
+  orgName: string | null;
+  role: string;
+  invitedName: string | null;
+  inviterName: string | null;
+  status: "pending" | "claimed";
+  emailHint: string | null;
+  viewerMatches: boolean;
+  viewerIsMember: boolean;
+}
+
+export async function getTeamInvite(memberId: string): Promise<TeamInvitePreview | null> {
+  if (!isSupabaseConfigured) {
+    const m = showTeam.find((t) => t.id === memberId);
+    const show = m ? shows.find((s) => s.id === m.showId) : null;
+    if (!m || !show) return null;
+    const org = orgs.find((o) => o.id === show.orgId);
+    return {
+      id: m.id,
+      showId: show.id,
+      showTitle: show.title,
+      orgName: org?.name ?? null,
+      role: m.role.replace(/_/g, " "),
+      invitedName: m.userName,
+      inviterName: "Jordan Ellery",
+      status: m.userId.startsWith("guest-") ? "pending" : "claimed",
+      emailHint: m.email ? `${m.email[0]}•••@${m.email.split("@")[1]}` : null,
+      viewerMatches: false,
+      viewerIsMember: false,
+    };
+  }
+  const { data, error } = await getSupabase().rpc("get_team_invite", {
+    p_member_id: memberId,
+  });
+  if (error) throw new Error(error.message);
+  return (data as TeamInvitePreview | null) ?? null;
+}
+
+/** Claim a show-team seat for the signed-in user. Returns the show id. */
+export async function acceptTeamInvite(memberId: string): Promise<string> {
+  if (!isSupabaseConfigured) {
+    const m = showTeam.find((t) => t.id === memberId);
+    if (!m) throw new Error("This invite link isn't valid.");
+    m.userId = "user-team-1";
+    return m.showId;
+  }
+  const { data, error } = await getSupabase().rpc("accept_team_invite", {
+    p_member_id: memberId,
+  });
+  if (error) throw new Error(error.message);
+  return data as string;
+}
+
+/**
+ * Show-team seats the signed-in user holds (linked rows), with show + org
+ * names — used by onboarding's invited path so a person who was added to a
+ * production team is greeted with the show, not the blank fork.
+ */
+export async function getMyTeamSeats(
+  userId: string
+): Promise<{ memberId: string; showId: string; showTitle: string; orgName: string | null; role: string }[]> {
+  if (!isSupabaseConfigured) return [];
+  try {
+    const { data, error } = await getSupabase()
+      .from("show_team_members")
+      .select("id, show_id, show_team_roles(role_title, sort_order), shows:show_id(title, orgs:org_id(name))")
+      .eq("user_id", userId)
+      .order("created_at");
+    if (error || !data) return [];
+    /* eslint-disable @typescript-eslint/no-explicit-any */
+    return (data as any[])
+      .filter((r) => r.shows)
+      .map((r) => {
+        const roles = [...(r.show_team_roles ?? [])].sort(
+          (a: any, b: any) => (a.sort_order ?? 0) - (b.sort_order ?? 0)
+        );
+        return {
+          memberId: r.id,
+          showId: r.show_id,
+          showTitle: r.shows.title as string,
+          orgName: (r.shows.orgs?.name as string | undefined) ?? null,
+          role: String(roles[0]?.role_title ?? "team member").replace(/_/g, " "),
+        };
+      });
+    /* eslint-enable @typescript-eslint/no-explicit-any */
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -753,6 +888,27 @@ export async function claimPendingInvites(): Promise<number> {
       if (/already been used|cancelled|isn't valid/i.test(msg)) forgetPendingInvite();
       console.warn("Invite link claim skipped:", msg);
     }
+  }
+  // Same for a remembered show-team link (migration 029).
+  const pendingTeamLink = readPendingTeamInvite();
+  if (pendingTeamLink) {
+    try {
+      await acceptTeamInvite(pendingTeamLink);
+      claimedByLink += 1;
+      forgetPendingTeamInvite();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      if (/already been used|isn't valid/i.test(msg)) forgetPendingTeamInvite();
+      console.warn("Team invite link claim skipped:", msg);
+    }
+  }
+  // Email-match any show-team seats a director entered before the account
+  // existed (claim_team_memberships, migration 029). Best-effort.
+  try {
+    const { error } = await getSupabase().rpc("claim_team_memberships");
+    if (error) console.warn("Team seat auto-link skipped:", error.message);
+  } catch (e) {
+    console.warn("Team seat auto-link skipped:", e);
   }
 
   // Same email-match moment: attach any guest volunteer signups made with
@@ -3529,17 +3685,29 @@ export async function addTeamMember(data: Omit<ShowTeamMember, "id">): Promise<S
     });
     if (roleError) throw new Error(roleError.message);
 
-    if (linkedUserId) {
-      const showTitle = await getShowTitle(data.showId);
-      await pushNotification({
-        recipientId: linkedUserId,
-        showId: data.showId,
-        type: "system",
-        title: "You've Joined a Production Team",
-        body: `You've been added as ${data.role.replace(/_/g, " ")}${showTitle ? ` for ${showTitle}` : ""}.`,
-        showTitle,
-        linkUrl: `/shows/${data.showId}/setup`,
-      });
+    // Tell them (migration 029): linked accounts get an in-app notification
+    // (emails via the webhook); guests with an email get a real invite email
+    // linking to /join/team/<id>. Best-effort — never fails the add. Pre-029
+    // the RPC is missing: fall back to the old linked-only notification so
+    // nothing regresses, and the guest simply stays "Not invited yet" with a
+    // copyable link on the team card.
+    const { error: notifyError } = await supabase.rpc("notify_team_member", {
+      p_member_id: tm.id,
+    });
+    if (notifyError) {
+      console.warn("notify_team_member skipped (paste migration 029):", notifyError.message);
+      if (linkedUserId) {
+        const showTitle = await getShowTitle(data.showId);
+        await pushNotification({
+          recipientId: linkedUserId,
+          showId: data.showId,
+          type: "system",
+          title: "You've Joined a Production Team",
+          body: `You've been added as ${data.role.replace(/_/g, " ")}${showTitle ? ` for ${showTitle}` : ""}.`,
+          showTitle,
+          linkUrl: `/shows/${data.showId}/setup`,
+        });
+      }
     }
 
     return {
@@ -3551,6 +3719,8 @@ export async function addTeamMember(data: Omit<ShowTeamMember, "id">): Promise<S
       canEvaluate: data.canEvaluate,
       email: data.email ?? null,
       phone: data.phone ?? null,
+      isGuest: !linkedUserId,
+      invitedAt: notifyError ? null : new Date().toISOString(),
     };
   }
   await delay(300);

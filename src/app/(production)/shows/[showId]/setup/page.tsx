@@ -18,6 +18,7 @@ import {
   deleteShowRole,
   addTeamMember,
   removeTeamMember,
+  teamInviteLink,
   createAuditionGroup,
   updateAuditionGroup,
   deleteAuditionGroup,
@@ -354,9 +355,18 @@ export default function ShowSetupPage() {
 
   const addMemberMutation = useMutation({
     mutationFn: addTeamMember,
-    onSuccess: () => {
+    onSuccess: (added) => {
       queryClient.invalidateQueries({ queryKey: ["showSetup", showId] });
-      toast("success", "Team member added!");
+      toast(
+        "success",
+        added.isGuest
+          ? added.email
+            ? added.invitedAt
+              ? `${added.userName} added — invitation on its way.`
+              : `${added.userName} added. Copy their invite link from the Team card to send it.`
+            : `${added.userName} added (no email, so no invitation).`
+          : `${added.userName} added — they've been notified.`
+      );
       setMemberDraft({ name: "", email: "", role: "stage_manager", canEvaluate: false, phone: "" });
       setAddMemberOpen(false);
     },
@@ -1092,19 +1102,45 @@ export default function ShowSetupPage() {
             {team.length > 0 ? (
               <div className="flex flex-col gap-3">
                 {team.map((member) => (
-                  <div key={member.id} className="flex items-center justify-between">
-                    <div>
+                  <div key={member.id} className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
                       <div className="flex items-center gap-2">
-                        <span className="text-sm font-semibold text-curtain-900">{member.userName}</span>
+                        <span className="text-sm font-semibold text-curtain-900 truncate">{member.userName}</span>
+                        {member.isGuest && (
+                          <Badge variant="warning" size="sm">
+                            {member.email ? (member.invitedAt ? "Invited" : "Not invited yet") : "No email"}
+                          </Badge>
+                        )}
                       </div>
                       <p className="text-xs text-clay-500">{formatTeamRole(member.role)}{member.canEvaluate ? " · Evaluator" : ""}</p>
                     </div>
-                    <button
-                      onClick={() => removeMemberMutation.mutate(member.id)}
-                      className="text-clay-300 hover:text-ruby-500 transition p-1"
-                    >
-                      <Trash className="w-4 h-4" weight="bold" />
-                    </button>
+                    <div className="flex items-center gap-1 flex-shrink-0">
+                      {member.isGuest && isSupabaseConfigured && (
+                        <button
+                          onClick={async () => {
+                            const ok = await copyText(teamInviteLink(member.id));
+                            toast(
+                              ok ? "success" : "error",
+                              ok
+                                ? `Invite link copied — text or email it to ${member.userName}.`
+                                : "Couldn't copy. Try again."
+                            );
+                          }}
+                          className="h-8 px-2 flex items-center gap-1.5 rounded-lg text-xs font-semibold text-curtain-700 hover:bg-cream-100 transition-colors"
+                          aria-label={`Copy invite link for ${member.userName}`}
+                        >
+                          <LinkSimple className="w-4 h-4" weight="bold" />
+                          <span className="hidden sm:inline">Copy link</span>
+                        </button>
+                      )}
+                      <button
+                        onClick={() => removeMemberMutation.mutate(member.id)}
+                        className="text-clay-300 hover:text-ruby-500 transition p-1"
+                        aria-label={`Remove ${member.userName}`}
+                      >
+                        <Trash className="w-4 h-4" weight="bold" />
+                      </button>
+                    </div>
                   </div>
                 ))}
               </div>
@@ -1679,6 +1715,12 @@ export default function ShowSetupPage() {
             <input type="checkbox" checked={memberDraft.canEvaluate} onChange={(e) => setMemberDraft({ ...memberDraft, canEvaluate: e.target.checked })} className="accent-stage-500 w-4 h-4" />
             <span className="text-sm text-curtain-800">Can evaluate actors (leave notes, shortlist)</span>
           </label>
+          <p className="text-[11px] text-clay-500 leading-relaxed">
+            With an email, they get an invitation: Overture users see it in the app;
+            everyone else gets an email with a join link (usually within 15 minutes).
+            You can also copy their link from the Team card and text it yourself.
+            Without an email they&apos;re listed for reference only.
+          </p>
           <div className="flex justify-end gap-3 pt-2">
             <Button variant="ghost" onClick={() => setAddMemberOpen(false)}>Cancel</Button>
             <Button onClick={submitMember} loading={addMemberMutation.isPending}>Add Member</Button>

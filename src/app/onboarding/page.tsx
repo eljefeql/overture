@@ -12,6 +12,7 @@ import {
   findSimilarOrgs,
   getMyOrgMemberships,
   getMyPendingInvites,
+  getMyTeamSeats,
   type PendingOrgInvite,
 } from "@/lib/api/client";
 import {
@@ -177,9 +178,10 @@ function OnboardingWizard() {
       // Sign-in/restore fire the claim without awaiting it — finish it here
       // so a just-confirmed invitee's membership exists before we look.
       await claimPendingInvites();
-      const [pending, memberships] = await Promise.all([
+      const [pending, memberships, seats] = await Promise.all([
         getMyPendingInvites(),
         getMyOrgMemberships(user?.id ?? "").catch(() => []),
+        getMyTeamSeats(user?.id ?? ""),
       ]);
       const claimed: PendingOrgInvite[] = memberships
         .filter((m) => !pending.some((p) => p.orgId === m.org.id))
@@ -192,7 +194,21 @@ function OnboardingWizard() {
           inviterName: null,
           alreadyMember: true,
         }));
-      return [...pending, ...claimed];
+      // Show-team seats (migration 029): a collaborator added to one
+      // production, with no theatre membership of their own.
+      const teamSeats: PendingOrgInvite[] = seats.map((s) => ({
+        id: `team-${s.memberId}`,
+        orgId: "",
+        orgName: s.orgName ?? s.showTitle,
+        role: "member",
+        invitedName: null,
+        inviterName: null,
+        alreadyMember: true,
+        kind: "team",
+        showId: s.showId,
+        showTitle: s.showTitle,
+      }));
+      return [...pending, ...claimed, ...teamSeats];
     },
     enabled: isSupabaseConfigured && !!user?.id && path === null,
     staleTime: 60_000,
@@ -369,15 +385,18 @@ function OnboardingWizard() {
       // Make the theatre that invited them the ACTIVE one, and make sure
       // useOrg sees the new membership before /org renders.
       const first = pendingInvites[0];
-      if (user?.id && first) selectOrgForUser(user.id, first.orgId);
+      if (user?.id && first && first.orgId) selectOrgForUser(user.id, first.orgId);
       queryClient.invalidateQueries({ queryKey: ["myOrg"] });
       queryClient.invalidateQueries({ queryKey: ["myPendingInvites"] });
       const roleOption =
         PRIMARY_ROLE_OPTIONS.find((o) => o.value === primaryRole) ??
         PRIMARY_ROLE_OPTIONS[0];
-      switchRole({ type: "team", showId: "show-1", teamRole: roleOption.teamRole });
-      track("onboarding_completed", { path: "invited" });
-      router.push("/org");
+      switchRole({ type: "team", showId: first?.showId ?? "show-1", teamRole: roleOption.teamRole });
+      track("onboarding_completed", { path: first?.kind === "team" ? "team" : "invited" });
+      // A show-team seat lands on that show; a theatre member on the theatre.
+      router.push(
+        first?.kind === "team" && first.showId ? `/shows/${first.showId}/setup` : "/org"
+      );
     },
     onError: () => toast("error", "Something went wrong. Please try again."),
   });
@@ -455,6 +474,8 @@ function OnboardingWizard() {
   if (showInvitedPath) {
     const invite = pendingInvites[0];
     const extraCount = pendingInvites.length - 1;
+    const isTeam = invite.kind === "team";
+    const joinTarget = isTeam ? invite.showTitle ?? "the show" : invite.orgName;
     return (
       <div className="max-w-2xl mx-auto px-6 py-12">
         <div className="text-center mb-8 animate-fade-up">
@@ -462,10 +483,12 @@ function OnboardingWizard() {
             <Buildings className="w-7 h-7 text-stage-600" weight="duotone" />
           </div>
           <h1 className="text-3xl font-display text-curtain-900 mb-2">
-            You&apos;re invited to {invite.orgName}
+            {isTeam ? `You're on the team for ${invite.showTitle}` : `You're invited to ${invite.orgName}`}
           </h1>
           <p className="text-sm text-clay-500 max-w-md mx-auto">
-            {invite.alreadyMember
+            {isTeam
+              ? `You've been added to the production team for ${invite.showTitle}${invite.orgName && invite.orgName !== invite.showTitle ? ` at ${invite.orgName}` : ""}.`
+              : invite.alreadyMember
               ? `You've been added to ${invite.orgName} as ${ORG_ROLE_LABEL[invite.role] ?? "a member"}.`
               : `${invite.inviterName ?? "Someone"} added you to ${invite.orgName} as ${ORG_ROLE_LABEL[invite.role] ?? "a member"}.`}
             {extraCount > 0 &&
@@ -503,7 +526,7 @@ function OnboardingWizard() {
             </div>
             <div className="space-y-1">
               <label className="block text-xs font-semibold text-curtain-700 tracking-wide">
-                What you do at {invite.orgName}
+                What you do at {joinTarget}
               </label>
               <select
                 value={primaryRole}
@@ -529,14 +552,14 @@ function OnboardingWizard() {
               className="text-xs text-clay-500 hover:text-curtain-700 underline-offset-2 hover:underline text-left"
               onClick={() => setDeclinedInviteFlow(true)}
             >
-              Not here for {invite.orgName}? Set up as an actor or start your own theatre
+              Not here for {joinTarget}? Set up as an actor or start your own theatre
             </button>
             <Button
               onClick={submitInvited}
               loading={invitedMutation.isPending}
               icon={<ArrowRight className="w-4 h-4" weight="bold" />}
             >
-              Join {invite.orgName}
+              {isTeam ? "Go to the show" : `Join ${invite.orgName}`}
             </Button>
           </div>
         </Card>

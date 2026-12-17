@@ -1,52 +1,124 @@
 -- ============================================================================
--- Overture 2.0 — Migration 028: Tokened invite links + no silent expiry
+-- Overture 2.0 — Migration 029: Show-team invites (guests actually get one)
 -- ============================================================================
--- Prod incident 2026-11-23: a theatre invited a real person; the invite email
--- sat unsent for weeks (RESEND_FROM), by the time it went out the invite had
--- auto-expired (14-day default), so her sign-in claimed nothing, she was
--- walked through "create your theatre", and her theatre never appeared.
--- Email-matching was the ONLY join mechanism, and it had three silent
--- failure modes: expiry, a different sign-up address, and a claim that ran
--- fire-and-forget before the screens that needed it.
+-- Prod incident 2026-12-16: "the production team isn't getting the invites —
+-- the cast did." Root cause: a show-team member added WITHOUT an existing
+-- Overture account was stored as a guest (name + email) and NOTHING was ever
+-- sent to them. There was no email path, no link, and no way for them to
+-- claim the seat later. Cast members (024) and theatre members (020/028) had
+-- invite paths; the production team never did.
 --
--- This migration makes joining a theatre bulletproof:
+-- This migration gives show-team guests the same bulletproof join as 028:
 --
---   1. Invites no longer expire on their own (default 1 year, claim ignores
---      the date). Time-expired rows are restored to pending. Revoked rows
---      (status 'expired' with a future expires_at) stay revoked.
---   2. Every invite is a LINK: /join/<invite id>. The id is an unguessable
---      uuid; possessing the link proves possession of the invite. Works for
---      any signed-in account, any email, any time — and the admin can copy
---      it off the members list and text it, so email is never the only path.
---   3. get_org_invite(id)  — anon-safe preview (theatre, inviter, role,
---      masked email, whether the viewer's email matches).
---   4. accept_org_invite(id) — claims THIS invite for the signed-in user
---      regardless of email. Idempotent. Records accepted_by / accepted_at.
---   5. claim_org_invites() — email path kept (no expiry; also matches the
---      auth email, not just profiles.email).
---   6. notify_org_invite — emails and in-app pings now link to /join/<id>.
+--   1. show_team_members gains invited_by / invited_at / claimed_at.
+--   2. notify_team_member(member_id) — called right after a team add:
+--        · linked account → in-app notification (emails via the webhook)
+--        · guest w/ email → warm invite email via guest_emails, linking to
+--          /join/team/<member id> (kind 'org_invite' so the ALREADY-DEPLOYED
+--          send-reminders template renders a "Join on Overture" button —
+--          no edge-function redeploy needed). Dedupe 'team_invite:<id>'.
+--   3. get_team_invite(id) — anon-safe preview for the /join/team page.
+--   4. accept_team_invite(id) — claims THIS seat for the signed-in user,
+--      any email. Idempotent; merges if they're already on the team.
+--   5. claim_team_memberships() — email-match auto-link at sign-in
+--      (joins claim_org_invites / claim_cast_assignments in
+--      claimPendingInvites).
+--   6. Backfill: every guest team member with an email on a non-archived
+--      show, never invited, gets their email queued now (≤15 min).
 -- ============================================================================
 
--- 1. Expiry ------------------------------------------------------------------
-ALTER TABLE public.org_invites
-  ALTER COLUMN expires_at SET DEFAULT (now() + interval '1 year');
+ALTER TABLE public.show_team_members
+  ADD COLUMN IF NOT EXISTS invited_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
+  ADD COLUMN IF NOT EXISTS invited_at timestamptz,
+  ADD COLUMN IF NOT EXISTS claimed_at timestamptz;
 
-ALTER TABLE public.org_invites
-  ADD COLUMN IF NOT EXISTS accepted_by uuid REFERENCES public.profiles(id) ON DELETE SET NULL,
-  ADD COLUMN IF NOT EXISTS accepted_at timestamptz;
+-- ----------------------------------------------------------------------------
+-- 2. notify_team_member
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.notify_team_member(p_member_id uuid)
+RETURNS void
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path = public
+AS $$
+DECLARE
+  v_m record;
+  v_show_title text;
+  v_org_name text;
+  v_role text;
+  v_inviter text;
+BEGIN
+  IF auth.uid() IS NULL THEN
+    RAISE EXCEPTION 'Not authenticated';
+  END IF;
 
--- Restore invites that expired purely by time (never used, never revoked).
-UPDATE public.org_invites
-SET status = 'pending', expires_at = now() + interval '1 year'
-WHERE status = 'expired' AND expires_at <= now();
+  SELECT * INTO v_m FROM show_team_members WHERE id = p_member_id;
+  IF v_m IS NULL THEN
+    RETURN;
+  END IF;
+  IF NOT is_show_manager(v_m.show_id) THEN
+    RAISE EXCEPTION 'Only the show team can send team invitations';
+  END IF;
 
--- Push out every still-pending invite so none can lapse.
-UPDATE public.org_invites
-SET expires_at = greatest(expires_at, now() + interval '1 year')
-WHERE status = 'pending';
+  SELECT s.title, o.name INTO v_show_title, v_org_name
+    FROM shows s LEFT JOIN orgs o ON o.id = s.org_id
+    WHERE s.id = v_m.show_id;
+  SELECT role_title INTO v_role
+    FROM show_team_roles WHERE team_member_id = v_m.id
+    ORDER BY sort_order NULLS LAST LIMIT 1;
+  SELECT display_name INTO v_inviter FROM profiles WHERE id = auth.uid();
+  v_role := replace(coalesce(v_role, 'team member'), '_', ' ');
 
--- 2. Anyone (incl. anon) may read a single invite by id -----------------------
-CREATE OR REPLACE FUNCTION public.get_org_invite(p_invite_id uuid)
+  IF v_m.user_id IS NOT NULL THEN
+    INSERT INTO notifications (user_id, type, title, body, show_title, link_url)
+    VALUES (
+      v_m.user_id,
+      'system',
+      'You''ve joined a production team',
+      coalesce(nullif(btrim(coalesce(v_inviter, '')), ''), 'Someone') ||
+        ' added you to the team for ' || coalesce(v_show_title, 'a show') ||
+        ' at ' || coalesce(v_org_name, 'the theatre') ||
+        ' as ' || v_role || '.',
+      v_show_title,
+      '/shows/' || v_m.show_id::text || '/setup'
+    );
+  ELSIF v_m.guest_email IS NOT NULL AND btrim(v_m.guest_email) <> '' THEN
+    INSERT INTO guest_emails
+      (to_email, to_name, subject, body, show_title, kind, link_url, dedupe_key)
+    VALUES (
+      lower(btrim(v_m.guest_email)),
+      nullif(btrim(coalesce(v_m.guest_name, '')), ''),
+      coalesce(nullif(btrim(coalesce(v_inviter, '')), ''), 'Someone') ||
+        ' added you to the production team for ' || coalesce(v_show_title, 'a show'),
+      coalesce(nullif(btrim(coalesce(v_inviter, '')), ''), 'Someone') ||
+        ' added you to the team for ' || coalesce(v_show_title, 'a show') ||
+        ' at ' || coalesce(v_org_name, 'the theatre') ||
+        ' as ' || v_role || ' on Overture — where the show''s auditions,' ||
+        ' casting, schedule and announcements live. Use the button below to' ||
+        ' join: create a free account (any email address is fine) or sign in,' ||
+        ' and you''ll be connected to the show.',
+      v_show_title,
+      'org_invite',
+      '/join/team/' || v_m.id::text,
+      'team_invite:' || v_m.id::text
+    )
+    ON CONFLICT (dedupe_key) DO NOTHING;
+  ELSE
+    RETURN; -- display-only guest with no email: nothing to send
+  END IF;
+
+  UPDATE show_team_members
+  SET invited_at = now(), invited_by = coalesce(invited_by, auth.uid())
+  WHERE id = v_m.id;
+END;
+$$;
+
+GRANT EXECUTE ON FUNCTION public.notify_team_member(uuid) TO authenticated;
+
+-- ----------------------------------------------------------------------------
+-- 3. get_team_invite — anon-safe preview
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.get_team_invite(p_member_id uuid)
 RETURNS jsonb
 LANGUAGE plpgsql
 STABLE
@@ -54,49 +126,54 @@ SECURITY DEFINER
 SET search_path = public
 AS $$
 DECLARE
-  v_invite record;
-  v_org record;
+  v_m record;
+  v_show record;
+  v_org_name text;
+  v_role text;
   v_inviter text;
   v_viewer_email text;
-  v_local text;
-  v_domain text;
+  v_email text;
 BEGIN
-  SELECT * INTO v_invite FROM org_invites WHERE id = p_invite_id;
-  IF v_invite IS NULL THEN
+  SELECT * INTO v_m FROM show_team_members WHERE id = p_member_id;
+  IF v_m IS NULL THEN
     RETURN NULL;
   END IF;
-  SELECT id, name, slug INTO v_org FROM orgs WHERE id = v_invite.org_id;
-  SELECT display_name INTO v_inviter FROM profiles WHERE id = v_invite.invited_by;
+  SELECT id, title, org_id INTO v_show FROM shows WHERE id = v_m.show_id;
+  SELECT name INTO v_org_name FROM orgs WHERE id = v_show.org_id;
+  SELECT role_title INTO v_role
+    FROM show_team_roles WHERE team_member_id = v_m.id
+    ORDER BY sort_order NULLS LAST LIMIT 1;
+  SELECT display_name INTO v_inviter FROM profiles WHERE id = v_m.invited_by;
 
   v_viewer_email := lower(coalesce(auth.jwt() ->> 'email', ''));
-  v_local  := split_part(v_invite.email, '@', 1);
-  v_domain := split_part(v_invite.email, '@', 2);
+  v_email := lower(btrim(coalesce(v_m.guest_email, '')));
 
   RETURN jsonb_build_object(
-    'id',            v_invite.id,
-    'orgId',         v_org.id,
-    'orgName',       v_org.name,
-    'orgSlug',       v_org.slug,
-    'role',          v_invite.role,
-    'invitedName',   v_invite.invited_name,
-    'inviterName',   nullif(btrim(coalesce(v_inviter, '')), ''),
-    'status',        v_invite.status,
-    -- "c•••@gmail.com": enough for the person to recognise it, nothing to leak.
-    'emailHint',     left(v_local, 1) || '•••@' || v_domain,
-    'viewerMatches', (v_viewer_email <> '' AND v_viewer_email = lower(v_invite.email)),
-    'viewerIsMember', (
-      auth.uid() IS NOT NULL AND EXISTS (
-        SELECT 1 FROM org_members WHERE org_id = v_invite.org_id AND user_id = auth.uid()
-      )
-    )
+    'id',             v_m.id,
+    'showId',         v_show.id,
+    'showTitle',      v_show.title,
+    'orgName',        v_org_name,
+    'role',           replace(coalesce(v_role, 'team member'), '_', ' '),
+    'invitedName',    v_m.guest_name,
+    'inviterName',    nullif(btrim(coalesce(v_inviter, '')), ''),
+    'status',         CASE WHEN v_m.user_id IS NULL THEN 'pending' ELSE 'claimed' END,
+    'emailHint',      CASE WHEN v_email = '' THEN NULL
+                           ELSE left(split_part(v_email, '@', 1), 1) || '•••@' || split_part(v_email, '@', 2) END,
+    'viewerMatches',  (v_viewer_email <> '' AND v_viewer_email = v_email),
+    'viewerIsMember', (auth.uid() IS NOT NULL AND (
+                         v_m.user_id = auth.uid() OR EXISTS (
+                           SELECT 1 FROM show_team_members
+                           WHERE show_id = v_m.show_id AND user_id = auth.uid())))
   );
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.get_org_invite(uuid) TO anon, authenticated;
+GRANT EXECUTE ON FUNCTION public.get_team_invite(uuid) TO anon, authenticated;
 
--- 3. Accept THIS invite for the signed-in user, whatever their email ----------
-CREATE OR REPLACE FUNCTION public.accept_org_invite(p_invite_id uuid)
+-- ----------------------------------------------------------------------------
+-- 4. accept_team_invite — claim THIS seat, any email
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.accept_team_invite(p_member_id uuid)
 RETURNS uuid
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -104,62 +181,67 @@ SET search_path = public
 AS $$
 DECLARE
   v_user uuid := auth.uid();
-  v_invite record;
+  v_m record;
+  v_existing uuid;
   v_name text;
   v_email text;
+  v_show_title text;
 BEGIN
   IF v_user IS NULL THEN
     RAISE EXCEPTION 'Not authenticated';
   END IF;
 
-  SELECT * INTO v_invite FROM org_invites WHERE id = p_invite_id FOR UPDATE;
-  IF v_invite IS NULL THEN
+  SELECT * INTO v_m FROM show_team_members WHERE id = p_member_id FOR UPDATE;
+  IF v_m IS NULL THEN
     RAISE EXCEPTION 'This invite link isn''t valid.';
   END IF;
 
-  -- Already a member (by this or any route) → return quietly and leave the
-  -- invite alone: an admin opening a link they copied must not burn it.
-  IF EXISTS (SELECT 1 FROM org_members WHERE org_id = v_invite.org_id AND user_id = v_user) THEN
-    RETURN v_invite.org_id;
+  IF v_m.user_id = v_user THEN
+    RETURN v_m.show_id;
+  END IF;
+  IF v_m.user_id IS NOT NULL THEN
+    RAISE EXCEPTION 'This invite link has already been used by someone else. Ask the show to add you again.';
   END IF;
 
-  IF v_invite.status = 'accepted' AND v_invite.accepted_by IS NOT NULL
-     AND v_invite.accepted_by <> v_user THEN
-    RAISE EXCEPTION 'This invite link has already been used by someone else. Ask the theatre to send a new one.';
+  -- Already on this team under another row (e.g. added twice)? Keep the
+  -- existing linked row, carry over the guest row's roles, drop the guest.
+  SELECT id INTO v_existing FROM show_team_members
+    WHERE show_id = v_m.show_id AND user_id = v_user;
+  IF v_existing IS NOT NULL THEN
+    UPDATE show_team_roles SET team_member_id = v_existing WHERE team_member_id = v_m.id;
+    DELETE FROM show_team_members WHERE id = v_m.id;
+    RETURN v_m.show_id;
   END IF;
-  IF v_invite.status = 'expired' THEN
-    RAISE EXCEPTION 'This invite was cancelled by the theatre. Ask them to send a new one.';
-  END IF;
 
-  INSERT INTO org_members (org_id, user_id, role, invited_by)
-  VALUES (v_invite.org_id, v_user, v_invite.role, v_invite.invited_by)
-  ON CONFLICT (org_id, user_id) DO NOTHING;
+  UPDATE show_team_members
+  SET user_id = v_user, claimed_at = now()
+  WHERE id = v_m.id;
 
-  UPDATE org_invites
-  SET status = 'accepted', accepted_by = v_user, accepted_at = now()
-  WHERE id = v_invite.id;
-
-  -- Tell the inviter.
   SELECT display_name, email INTO v_name, v_email FROM profiles WHERE id = v_user;
-  IF v_invite.invited_by IS NOT NULL AND v_invite.invited_by <> v_user THEN
-    INSERT INTO notifications (user_id, type, title, body, link_url)
+  SELECT title INTO v_show_title FROM shows WHERE id = v_m.show_id;
+  IF v_m.invited_by IS NOT NULL AND v_m.invited_by <> v_user THEN
+    INSERT INTO notifications (user_id, type, title, body, show_title, link_url)
     VALUES (
-      v_invite.invited_by,
+      v_m.invited_by,
       'system',
-      'Invite Accepted',
-      coalesce(nullif(v_name, ''), v_email, 'Someone') || ' joined your theatre.',
-      '/org'
+      'Team member joined',
+      coalesce(nullif(v_name, ''), v_email, 'Someone') || ' joined the team for ' ||
+        coalesce(v_show_title, 'your show') || '.',
+      v_show_title,
+      '/shows/' || v_m.show_id::text || '/setup'
     );
   END IF;
 
-  RETURN v_invite.org_id;
+  RETURN v_m.show_id;
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.accept_org_invite(uuid) TO authenticated;
+GRANT EXECUTE ON FUNCTION public.accept_team_invite(uuid) TO authenticated;
 
--- 4. Email-match claim: no expiry, matches the auth email too ----------------
-CREATE OR REPLACE FUNCTION public.claim_org_invites()
+-- ----------------------------------------------------------------------------
+-- 5. claim_team_memberships — email-match at sign-in
+-- ----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION public.claim_team_memberships()
 RETURNS integer
 LANGUAGE plpgsql
 SECURITY DEFINER
@@ -169,129 +251,79 @@ DECLARE
   v_user uuid := auth.uid();
   v_email text;
   v_auth_email text;
-  v_name text;
-  v_invite record;
-  v_claimed integer := 0;
+  v_m record;
+  v_count integer := 0;
+  v_existing uuid;
 BEGIN
   IF v_user IS NULL THEN
     RAISE EXCEPTION 'Not authenticated';
   END IF;
-
-  SELECT email, display_name INTO v_email, v_name FROM profiles WHERE id = v_user;
+  SELECT email INTO v_email FROM profiles WHERE id = v_user;
   v_auth_email := auth.jwt() ->> 'email';
   IF v_email IS NULL AND v_auth_email IS NULL THEN
     RETURN 0;
   END IF;
 
-  FOR v_invite IN
-    SELECT * FROM org_invites
-    WHERE status = 'pending'
-      AND (lower(email) = lower(coalesce(v_email, ''))
-           OR lower(email) = lower(coalesce(v_auth_email, '')))
+  FOR v_m IN
+    SELECT * FROM show_team_members
+    WHERE user_id IS NULL
+      AND guest_email IS NOT NULL
+      AND (lower(btrim(guest_email)) = lower(coalesce(v_email, ''))
+           OR lower(btrim(guest_email)) = lower(coalesce(v_auth_email, '')))
   LOOP
-    INSERT INTO org_members (org_id, user_id, role, invited_by)
-    VALUES (v_invite.org_id, v_user, v_invite.role, v_invite.invited_by)
-    ON CONFLICT (org_id, user_id) DO NOTHING;
-
-    UPDATE org_invites
-    SET status = 'accepted', accepted_by = v_user, accepted_at = now()
-    WHERE id = v_invite.id;
-    v_claimed := v_claimed + 1;
-
-    IF v_invite.invited_by IS NOT NULL AND v_invite.invited_by <> v_user THEN
-      INSERT INTO notifications (user_id, type, title, body, link_url)
-      VALUES (
-        v_invite.invited_by,
-        'system',
-        'Invite Accepted',
-        coalesce(nullif(v_name, ''), v_email, v_auth_email) || ' joined your theatre.',
-        '/org'
-      );
+    SELECT id INTO v_existing FROM show_team_members
+      WHERE show_id = v_m.show_id AND user_id = v_user;
+    IF v_existing IS NOT NULL THEN
+      UPDATE show_team_roles SET team_member_id = v_existing WHERE team_member_id = v_m.id;
+      DELETE FROM show_team_members WHERE id = v_m.id;
+    ELSE
+      UPDATE show_team_members SET user_id = v_user, claimed_at = now() WHERE id = v_m.id;
     END IF;
+    v_count := v_count + 1;
   END LOOP;
 
-  RETURN v_claimed;
+  RETURN v_count;
 END;
 $$;
 
-GRANT EXECUTE ON FUNCTION public.claim_org_invites() TO authenticated;
+GRANT EXECUTE ON FUNCTION public.claim_team_memberships() TO authenticated;
 
--- 5. Invite notifications link to the tokened join page ----------------------
-CREATE OR REPLACE FUNCTION public.notify_org_invite(p_invite_id uuid)
-RETURNS void
-LANGUAGE plpgsql
-SECURITY DEFINER
-SET search_path = public
-AS $$
-DECLARE
-  v_invite record;
-  v_recipient uuid;
-  v_org_name text;
-  v_inviter text;
-  v_link text;
-BEGIN
-  IF auth.uid() IS NULL THEN
-    RAISE EXCEPTION 'Not authenticated';
-  END IF;
+-- ----------------------------------------------------------------------------
+-- 6. Backfill: guests who were never told
+-- ----------------------------------------------------------------------------
+INSERT INTO guest_emails
+  (to_email, to_name, subject, body, show_title, kind, link_url, dedupe_key)
+SELECT
+  lower(btrim(m.guest_email)),
+  nullif(btrim(coalesce(m.guest_name, '')), ''),
+  coalesce(o.name, 'A theatre') || ' added you to the production team for ' || s.title,
+  coalesce(o.name, 'A theatre') || ' added you to the team for ' || s.title ||
+    ' as ' || replace(coalesce(r.role_title, 'team member'), '_', ' ') ||
+    ' on Overture — where the show''s auditions, casting, schedule and' ||
+    ' announcements live. Use the button below to join: create a free account' ||
+    ' (any email address is fine) or sign in, and you''ll be connected to the show.',
+  s.title,
+  'org_invite',
+  '/join/team/' || m.id::text,
+  'team_invite:' || m.id::text
+FROM show_team_members m
+JOIN shows s ON s.id = m.show_id
+LEFT JOIN orgs o ON o.id = s.org_id
+LEFT JOIN LATERAL (
+  SELECT role_title FROM show_team_roles
+  WHERE team_member_id = m.id ORDER BY sort_order NULLS LAST LIMIT 1
+) r ON true
+WHERE m.user_id IS NULL
+  AND m.guest_email IS NOT NULL AND btrim(m.guest_email) <> ''
+  AND m.invited_at IS NULL
+  AND s.status <> 'archived'
+ON CONFLICT (dedupe_key) DO NOTHING;
 
-  SELECT * INTO v_invite FROM org_invites WHERE id = p_invite_id;
-  IF v_invite IS NULL OR v_invite.status <> 'pending' THEN
-    RETURN;
-  END IF;
-  IF NOT is_org_admin(v_invite.org_id) THEN
-    RAISE EXCEPTION 'Only org admins can send invite notifications';
-  END IF;
-
-  SELECT name INTO v_org_name FROM orgs WHERE id = v_invite.org_id;
-  SELECT display_name INTO v_inviter
-    FROM profiles WHERE id = coalesce(v_invite.invited_by, auth.uid());
-  v_link := '/join/' || v_invite.id::text;
-
-  SELECT id INTO v_recipient
-    FROM profiles WHERE lower(email) = lower(v_invite.email);
-
-  IF v_recipient IS NOT NULL THEN
-    -- Existing Overture user → in-app notification (emails via the
-    -- notifications webhook). Clicking it accepts the invite.
-    INSERT INTO notifications (user_id, type, title, body, link_url)
-    VALUES (
-      v_recipient,
-      'system',
-      'Theatre Invitation',
-      coalesce(nullif(btrim(coalesce(v_inviter, '')), ''), 'Someone') ||
-        ' invited you to join ' || coalesce(v_org_name, 'a theatre') ||
-        '. Open this to accept.',
-      v_link
-    );
-  ELSE
-    -- No account yet → queue a real invite email. Sent by the send-reminders
-    -- cron via Resend (≤15 min). The dedupe_key makes repeat calls harmless.
-    INSERT INTO guest_emails
-      (to_email, to_name, subject, body, show_title, kind, link_url, dedupe_key)
-    VALUES (
-      lower(v_invite.email),
-      nullif(btrim(coalesce(v_invite.invited_name, '')), ''),
-      coalesce(nullif(btrim(coalesce(v_inviter, '')), ''), 'Someone') ||
-        ' invited you to join ' || coalesce(v_org_name, 'a theatre') || ' on Overture',
-      coalesce(nullif(btrim(coalesce(v_inviter, '')), ''), 'Someone') ||
-        ' added you to ' || coalesce(v_org_name, 'their theatre') ||
-        ' on Overture — the app ' || coalesce(v_org_name, 'the theatre') ||
-        ' uses to organize auditions, casting, and show communication.' ||
-        ' Use the button below to accept: create a free account (any email' ||
-        ' address is fine) or sign in, and you''ll be added to the theatre.',
-      NULL,
-      'org_invite',
-      v_link,
-      'org_invite:' || v_invite.id
-    )
-    ON CONFLICT (dedupe_key) DO NOTHING;
-  END IF;
-END;
-$$;
-
-GRANT EXECUTE ON FUNCTION public.notify_org_invite(uuid) TO authenticated;
-
--- 6. Pending invite emails already queued (not yet sent) get the new link ----
-UPDATE public.guest_emails g
-SET link_url = '/join/' || replace(g.dedupe_key, 'org_invite:', '')
-WHERE g.kind = 'org_invite' AND g.status = 'pending';
+UPDATE show_team_members m
+SET invited_at = now()
+FROM shows s
+WHERE s.id = m.show_id
+  AND m.user_id IS NULL
+  AND m.guest_email IS NOT NULL AND btrim(m.guest_email) <> ''
+  AND m.invited_at IS NULL
+  AND s.status <> 'archived';
