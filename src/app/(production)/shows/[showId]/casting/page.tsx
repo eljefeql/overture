@@ -760,7 +760,7 @@ export default function CastingBoardPage() {
         <div className="flex items-center gap-3 p-3 bg-stage-50 border border-stage-200 rounded-xl mb-6 animate-fade-up" style={{ animationDelay: "50ms" }}>
           <Warning className="w-5 h-5 text-stage-600" weight="duotone" />
           <p className="text-sm text-curtain-800">
-            <strong>{unfilledRoles}</strong> role{unfilledRoles !== 1 ? "s" : ""} still need a primary assignment.
+            <strong>{unfilledRoles}</strong> role{unfilledRoles !== 1 ? "s" : ""} still need{unfilledRoles === 1 ? "s" : ""} a primary assignment.
           </p>
         </div>
       )}

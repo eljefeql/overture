@@ -48,6 +48,7 @@ import {
   CalendarPlus,
   LockSimple,
   UsersThree,
+  CalendarX,
   CaretDown,
   CaretUp,
   Megaphone,
@@ -286,6 +287,10 @@ export default function AuditionDetailPage() {
   const openCallGroups = (groups ?? []).filter(isOpenSupplementalGroup);
   const supplementalActive =
     PAST_AUDITION_STATUSES.includes(show.status) && openCallGroups.length > 0;
+  // No way to sign up: the show is past open auditions and has no open
+  // supplemental call. Browsing visitors get an honest closed state.
+  const auditionsClosed =
+    PAST_AUDITION_STATUSES.includes(show.status) && !supplementalActive;
   const callTargetRoleIds = new Set(
     openCallGroups.flatMap((g) => g.targetRoleIds ?? [])
   );
@@ -387,11 +392,17 @@ export default function AuditionDetailPage() {
       case "signed-up":
         return <Badge variant="success" size="md">Signed Up</Badge>;
       default:
-        return supplementalActive ? (
-          <Badge variant="gold" size="md">Now Casting</Badge>
-        ) : (
-          <Badge variant="success" size="md">Auditions Open</Badge>
-        );
+        if (supplementalActive) return <Badge variant="gold" size="md">Now Casting</Badge>;
+        // Honest state for a show past open auditions (QA 2026-12-17: a cast
+        // show was still badged "Auditions Open" with a live signup button).
+        if (auditionsClosed) {
+          return (
+            <Badge variant="default" size="md">
+              {show.status === "cast" ? "Cast" : "Auditions Closed"}
+            </Badge>
+          );
+        }
+        return <Badge variant="success" size="md">Auditions Open</Badge>;
     }
   })();
 
@@ -1042,7 +1053,16 @@ export default function AuditionDetailPage() {
           flow — you can't audition for a show you help run. */}
       {phase === "browsing" && (
         <div className="sticky bottom-0 bg-cream-50/95 backdrop-blur-sm py-4 -mx-6 px-6 border-t border-cream-200">
-          {canManageShow ? (
+          {auditionsClosed ? (
+            <Card variant="flat" padding="compact">
+              <p className="flex items-center justify-center gap-2 text-sm text-curtain-800 text-center">
+                <CalendarX className="w-4 h-4 text-stage-500 flex-shrink-0" weight="duotone" />
+                {show.status === "cast"
+                  ? "This show has been cast. Auditions are closed."
+                  : "Auditions for this show have closed."}
+              </p>
+            </Card>
+          ) : canManageShow ? (
             <Card variant="flat" padding="compact">
               <p className="flex items-center justify-center gap-2 text-sm text-curtain-800">
                 <UsersThree className="w-4 h-4 text-stage-500 flex-shrink-0" weight="duotone" />

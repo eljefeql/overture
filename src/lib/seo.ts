@@ -88,6 +88,12 @@ export type OpenAuditionCard = {
  * the landing page must never hang on this. Mock mode or ANY failure → []
  * (the section simply doesn't render).
  */
+function yesterday(): string {
+  const d = new Date();
+  d.setDate(d.getDate() - 1);
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+}
+
 export async function getOpenAuditionCards(): Promise<OpenAuditionCard[]> {
   if (!isConfigured) return [];
   try {
@@ -96,7 +102,9 @@ export async function getOpenAuditionCards(): Promise<OpenAuditionCard[]> {
     // column doesn't exist, so fall back to the original select.
     const fetchCards = (select: string) =>
       fetch(
-        `${SUPABASE_URL}/rest/v1/shows?status=eq.auditions_open&select=${select}&order=audition_start.asc.nullslast&limit=4`,
+        // Only shows whose audition window hasn't passed (or has no dates
+        // yet) — QA 2026-12-17: the strip was four eight-month-old shows.
+        `${SUPABASE_URL}/rest/v1/shows?status=eq.auditions_open&select=${select}&or=(audition_end.gte.${yesterday()},and(audition_end.is.null,audition_start.gte.${yesterday()}),and(audition_end.is.null,audition_start.is.null))&order=audition_start.asc.nullslast&limit=4`,
         {
           headers: {
             apikey: SUPABASE_ANON_KEY!,

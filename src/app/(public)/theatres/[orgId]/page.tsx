@@ -110,15 +110,22 @@ export default function TheatrePage() {
 
   const allShows = shows ?? [];
   const openCalls = allShows.filter((s) => s.status === "auditions_open");
-  // Upcoming season: anything public and not yet closed — not just open calls.
+  // A cast show is "past" once it has closed (show_close behind us); until
+  // then it's the upcoming season. Archived is always past. (QA 2026-12-17:
+  // a just-cast show appeared under BOTH Upcoming Season and Past Productions.)
+  const todayKey = new Date().toISOString().slice(0, 10);
+  const isPast = (s: (typeof allShows)[number]) =>
+    s.status === "archived" ||
+    (s.status === "cast" && !!s.showClose && s.showClose.slice(0, 10) < todayKey);
+  // Upcoming season: anything public and not yet over — not just open calls.
   const upcoming = allShows
-    .filter((s) => !["setup", "archived"].includes(s.status))
+    .filter((s) => s.status !== "setup" && !isPast(s))
     .sort((a, b) => (a.showOpen ?? a.auditionStart ?? "").localeCompare(b.showOpen ?? b.auditionStart ?? ""));
-  // Past productions: auto-derived (cast/archived shows) MERGED with manual
+  // Past productions: auto-derived (closed/archived shows) MERGED with manual
   // history entries, sorted by year (newest first).
   const yearOf = (s: string | null) => (s ? Number(s.slice(0, 4)) || null : null);
   const autoPast = allShows
-    .filter((s) => s.status === "cast" || s.status === "archived")
+    .filter(isPast)
     .map((s) => ({
       key: `show-${s.id}`,
       title: s.title,

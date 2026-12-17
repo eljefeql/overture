@@ -2011,6 +2011,20 @@ const GEO_SHOW_SELECT = "*, orgs(name, latitude, longitude)";
 const ARCHIVED_SHOW_SELECT = "*, orgs(name, is_archived)";
 const ARCHIVED_GEO_SHOW_SELECT = "*, orgs(name, latitude, longitude, is_archived)";
 
+/** True when the show's audition window (end, else start) ended before
+ *  yesterday — local calendar dates, no timezone games. */
+export function isAuditionWindowPast(
+  s: { auditionStart: string | null; auditionEnd: string | null },
+  today = new Date()
+): boolean {
+  const last = s.auditionEnd ?? s.auditionStart;
+  if (!last) return false;
+  const y = new Date(today);
+  y.setDate(y.getDate() - 1);
+  const cutoff = `${y.getFullYear()}-${String(y.getMonth() + 1).padStart(2, "0")}-${String(y.getDate()).padStart(2, "0")}`;
+  return last.slice(0, 10) < cutoff;
+}
+
 export async function getOpenAuditions(
   filters?: DiscoverFilters,
   /** The signed-in viewer's geocoded home coordinates (from their profile).
@@ -2184,6 +2198,13 @@ export async function getOpenAuditions(
   // NOTE: Don't filter by radius here — we return all results
   // so the UI can split into "For You" (within radius) and "Nearby" (beyond radius)
 
+  // Stale listings: a show still flagged "auditions_open" whose audition
+  // window ended more than a day ago isn't auditioning anymore, whatever
+  // the theatre forgot to click (QA 2026-12-17: eight-month-old April
+  // auditions outranked a show auditioning this weekend). A show with an
+  // open supplemental call stays — that call IS the current audition.
+  results = results.filter((s) => s.seekingRoles?.length || !isAuditionWindowPast(s));
+
   // Filter by type
   if (filters?.showType && filters.showType !== "all") {
     results = results.filter((s) => s.showType === filters.showType);
@@ -2192,11 +2213,14 @@ export async function getOpenAuditions(
   // Sort
   const sortBy = filters?.sortBy ?? "suggested";
   if (sortBy === "suggested") {
-    // Promoted first, then by distance
+    // Promoted first, then by distance, then soonest audition first (the
+    // tiebreak that matters when nobody has coordinates, e.g. anonymous /browse).
     results.sort((a, b) => {
       if (a.isPromoted && !b.isPromoted) return -1;
       if (!a.isPromoted && b.isPromoted) return 1;
-      return (a.distanceMiles ?? 999) - (b.distanceMiles ?? 999);
+      const d = (a.distanceMiles ?? 999) - (b.distanceMiles ?? 999);
+      if (d !== 0) return d;
+      return (a.auditionStart ?? "9999").localeCompare(b.auditionStart ?? "9999");
     });
   } else if (sortBy === "newest") {
     results.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -2587,6 +2611,32 @@ export async function signUpForAudition(signup: {
       throw new Error(
         "You cannot audition for a show you are on the production team for."
       );
+    }
+
+    // Auditions must actually be open (QA 2026-12-17: a cast show still
+    // accepted signups). Past open auditions, the only door is an OPEN
+    // supplemental casting call block (migration 023).
+    const { data: showRow, error: showError } = await supabase
+      .from("shows").select("status").eq("id", signup.showId).maybeSingle();
+    if (showError) throw new Error(showError.message);
+    if (showRow && showRow.status !== "auditions_open") {
+      let viaOpenCall = false;
+      try {
+        const { data: g } = await supabase
+          .from("audition_groups")
+          .select("supplemental, supplemental_closed_at")
+          .eq("id", signup.groupId).maybeSingle();
+        viaOpenCall = !!g?.supplemental && !g?.supplemental_closed_at;
+      } catch {
+        viaOpenCall = false;
+      }
+      if (!viaOpenCall) {
+        throw new Error(
+          showRow.status === "cast"
+            ? "This show has already been cast — auditions are closed."
+            : "Auditions for this show have closed."
+        );
+      }
     }
 
     // Already signed up? (Withdrawn rows are revived instead of re-inserted —
