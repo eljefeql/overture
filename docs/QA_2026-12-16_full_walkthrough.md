@@ -60,6 +60,12 @@ session (commit noted) · FAIL = still broken · N/A = can't test on staging
 | 26 | Public volunteer page: claim a spot as a guest (name + email), spot count drops, give-up link | PASS | |
 | 27 | Landing page, /browse, SEO titles | PASS | |
 
+## Prod incident, same day (2026-12-17 afternoon)
+
+| # | Flow | Result | Notes |
+|---|------|--------|-------|
+| 28 | Already-cast show → add cast → "Review & send invitations" on a PHONE | **FIXED** | Reproduced at 375px: tapping the button dimmed the screen and showed nothing — the sheet was rendered below the viewport because the card it lives in keeps a transform after its entrance animation, which hijacks `position: fixed`. Modal now portals to document.body (fixes every modal in the app). Verified after the fix: sheet visible, 2 invitations sent, account holder notified in-app, guest row stamped invited. Commit on main. |
+
 ## Not testable on staging (honest gaps)
 
 - Brand-new email signup → confirmation email → return to the invite / audition page. Staging requires email confirmation and I have no inbox. The code path is the same `next` round-trip verified for sign-in.
