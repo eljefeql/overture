@@ -355,9 +355,17 @@ function isTodayOrFuture(dateStr: string): boolean {
 function buildUpcomingDates(activeShows: Show[]): UpcomingDate[] {
   const dates: UpcomingDate[] = [];
   for (const show of activeShows) {
+    // A cast show is past auditions/callbacks whatever its dates say; its
+    // rehearsals and opening night are exactly what's coming up (QA
+    // 2026-12-17: the timeline went blank the moment a show was cast).
+    const castAlready = show.status === "cast";
     const candidates: { label: string; date: string | null; href: string }[] = [
-      { label: "Auditions begin", date: show.auditionStart, href: `/shows/${show.id}/auditions` },
-      { label: "Callbacks", date: show.callbackDate, href: `/shows/${show.id}/callbacks` },
+      ...(castAlready
+        ? []
+        : [
+            { label: "Auditions begin", date: show.auditionStart, href: `/shows/${show.id}/auditions` },
+            { label: "Callbacks", date: show.callbackDate, href: `/shows/${show.id}/callbacks` },
+          ]),
       { label: "First rehearsal", date: show.rehearsalStart, href: getShowHref(show.id, show.status) },
       { label: "Opening night", date: show.showOpen, href: getShowHref(show.id, show.status) },
     ];
@@ -452,7 +460,10 @@ export default function ShowsListPage() {
   const activeShows = (shows ?? []).filter(
     (s) => s.status !== "cast" && s.status !== "archived"
   );
-  const upcomingDates = buildUpcomingDates(activeShows);
+  // The timeline also carries cast shows (rehearsals, opening night).
+  const upcomingDates = buildUpcomingDates(
+    (shows ?? []).filter((s) => s.status !== "archived")
+  );
   const hasShows = (shows?.length ?? 0) > 0;
 
   return (
