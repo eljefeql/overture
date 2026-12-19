@@ -43,7 +43,8 @@ A feature being LOCKED does not freeze *bugs*: fixing a clearly-broken behavior 
 ### Auth & onboarding
 | Feature | Status | Note |
 |---|---|---|
-| Login + Signup (email/password, confirm, email-confirmation state) | **LOCKED** | |
+| Login + Signup (email/password, confirm, email-confirmation state) | **LOCKED** | Gap fix 2026-12-18 (owner-raised: a password user who forgot it had NO way back in): cloud-mode "Forgot password?" link beside the password label → `/forgot-password`. |
+| Password reset (`/forgot-password` → `sendPasswordResetEmail(email, origin + '/reset-password')` → Supabase recovery email → `/reset-password` reads the session supabase-js opens from the link, `auth.updateUser({password})` (min 8 + confirm), toast, `getHomeRoute`; no session after 6s = "This link has expired" + Send a new link; the request page always says "check your inbox" so it can't probe for accounts; mock = cloud-only message) | **OPEN** | Built 2026-12-18. Verified on staging: request accepted (200), new password saved and signs in, expired-link state. The email round-trip itself needs a real inbox. Supabase Auth → URL Configuration must allow `<site>/reset-password` (Chris). |
 | Onboarding fork (Actor / Theatre-maker); actor wizard incl. minor/guardian branch; maker wizard creates a real org; **invited path** (2026-11-23, prod bug: an invited person was walked through "create your theatre" — the invite was only claimed silently at the end). Cloud-only: `/onboarding` first checks `getMyPendingInvites()` (own-email pending invites) + `getMyOrgMemberships()` (sign-in already auto-claims, so a confirmed-then-signed-in invitee arrives as a member with onboarding incomplete); any hit → "You're invited to {Theatre}" screen (name/pronouns/role, `completeInvitedOnboarding` → `/org` with that theatre selected) with a "Not here for X?" escape to the normal fork. Fork is held blank while the check runs so maker never flashes first. `OnboardingPage` waits for auth restore and keys the wizard on user id so prefills are right on hard loads. | **LOCKED** | Owner-approved 2026-10-09: maker "Your Primary Role" is a grouped CreativeRole-taxonomy select (board/admin/design/FOH roles + Other, per TALENT_DISCOVERY_SPEC); the chosen label is stored best-effort as a Key People row on the new theatre, with only the closest TeamRole kept for session state. Google OAuth users enter via `/auth/callback` (real `signInWithOAuth` flow, 2026-10-09) and route by onboarding step like password users. |
 | Sign-up wall (anon "Sign Up to Audition" → signup → return to show) | **LOCKED** | |
 | "My Theatre" entry in actor nav for org members | **LOCKED** | The actor↔theatre bridge. Multi-org (2026-07-06): the avatar dropdown + mobile menu list EACH theatre by name (click = select that theatre → `/org`) instead of just the first. |
@@ -437,6 +438,8 @@ See [[overture-access-gating]] memory for the full public-vs-gated model. The `(
 |-------------|--------------------|--------|
 | `/login`    | Real Supabase email+password sign-in (inline errors); Google button toasts until provider setup | Built |
 | `/signup`   | Real email+password signup (≥8 chars, confirm field, email-confirmation state) | Built |
+| `/forgot-password` | Request a Supabase password-recovery email (non-revealing "check your inbox" either way) | Built |
+| `/reset-password` | Landing for the recovery link — new password + confirm → `auth.updateUser`; expired-link state | Built |
 
 **Auth:** `AuthContext` is dual-mode — real Supabase sessions (signUp/signInWithPassword/signOut, restore via `getSession` + `onAuthStateChange`, profile row mapped to `User`) when `.env.local` is configured; the mock personas remain the fallback. Never use the service key — anon key only.
 

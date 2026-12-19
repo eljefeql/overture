@@ -5296,8 +5296,16 @@ export async function adminRemoveOrgMember(memberRowId: string): Promise<void> {
  * Supabase rate-limits it) — the same call the login page's "forgot
  * password" flow would use.
  */
-export async function sendPasswordResetEmail(email: string): Promise<void> {
+export async function sendPasswordResetEmail(
+  email: string,
+  /** Where the email's link lands. The forgot-password page passes
+   *  `/reset-password` so the user sets a new password right there. */
+  redirectTo?: string
+): Promise<void> {
   if (!isSupabaseConfigured) throw new Error(CLOUD_ONLY_ADMIN);
-  const { error } = await getSupabase().auth.resetPasswordForEmail(email);
+  const { error } = await getSupabase().auth.resetPasswordForEmail(
+    email.trim(),
+    redirectTo ? { redirectTo } : undefined
+  );
   if (error) throw new Error(error.message);
 }

@@ -126,9 +126,19 @@ function LoginForm() {
           />
         </div>
         <div className="space-y-1">
-          <label className="text-xs font-semibold text-curtain-300 tracking-wide">
-            Password
-          </label>
+          <div className="flex items-center justify-between">
+            <label className="text-xs font-semibold text-curtain-300 tracking-wide">
+              Password
+            </label>
+            {isSupabaseConfigured && (
+              <Link
+                href="/forgot-password"
+                className="text-xs text-stage-400 hover:text-stage-300"
+              >
+                Forgot password?
+              </Link>
+            )}
+          </div>
           <input
             type="password"
             value={password}
